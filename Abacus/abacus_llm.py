@@ -29,6 +29,7 @@ import threading
 import time
 from pathlib import Path
 
+import abacus_kaya
 import config
 
 HERE = Path(__file__).resolve().parent
@@ -187,11 +188,21 @@ class ClaudeCodeBackend(Backend):
 
     @staticmethod
     def _persona_file() -> Path:
-        """persona.md with {ABACUS_DIR} filled in (the guide it points to lives next to it)."""
-        out = HERE / "persona.rendered.md"
-        text = (HERE / "persona.md").read_text(encoding="utf-8")
-        out.write_text(text.replace("{ABACUS_DIR}", str(HERE)), encoding="utf-8")
-        return out
+        """The character and working rules for the agent. A conversation keeps the file it was
+        started with, so switching Kaya mode means starting a new conversation (reset())."""
+        # persona.md says {ABACUS_DIR} where it points at files next to it; fill that in here
+        text = (HERE / "persona.md").read_text("utf-8").replace("{ABACUS_DIR}", str(HERE))
+        base = HERE / "persona.rendered.md"
+        base.write_text(text, "utf-8")
+        if not abacus_kaya.active():
+            return base
+        try:
+            out = HERE / "persona_kaya.generated.md"   # rebuilt each time from persona.md + kaya.md
+            out.write_text(abacus_kaya.persona(text), "utf-8")
+            return out
+        except Exception:
+            log.exception("Kaya's character could not be prepared; using Abacus's")
+            return base
 
     def _agent_args(self) -> list[str]:
         cmd = [

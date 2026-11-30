@@ -58,14 +58,38 @@ VOICE_EFFECT = True     # faint metallic echo, like a voice inside the suit; Fal
 # Offline fallback: substring of an installed Windows SAPI voice ("David", "Zira"); None = default.
 SAPI_VOICE_NAME = "David"
 
+# Kaya mode: a second voice and personality. "Abacus, enable Kaya mode" switches it on; she then
+# answers to "Kaya" as well. "Kaya, disable Kaya mode" (or "back to Abacus") switches it off.
+# It is never on after a restart unless Abacus is started with --kaya. Her character is in
+# kaya.md; how the voice is shaped is in abacus_kaya.py.
+KAYA_MODE = True                 # False = the feature is off and the phrases above do nothing special
+# An adult American woman's neural voice. `python abacus.py --voices kaya` plays the candidates.
+KAYA_VOICE = "en-US-AvaNeural"   # the "Multilingual" voices take about three times as long to answer
+KAYA_VOICE_RATE = "-10%"         # slower than normal: unhurried
+KAYA_VOICE_PITCH = "-12Hz"       # lower than normal: a deeper, smokier register
+KAYA_EXPRESSIVE = True           # voice each sentence separately, with its own speed, pitch and pause
+KAYA_WARM_TONE = True            # close-microphone sound: fuller lows, softer edge (no echo)
+KAYA_SAPI_VOICE_NAME = "Zira"    # offline fallback voice in Kaya mode
+# Words she says wrong, respelled the way they sound (for the voice only; the pop-up shows the
+# normal spelling). For example {"Loki": "Low-kee"}.
+KAYA_PRONOUNCE = {}
+
 # Command recording (seconds).
-COMMAND_START_TIMEOUT = 6     # how long to wait for you to start talking after the chime
-FOLLOWUP_WINDOW = 0           # seconds to accept a follow-up without the wake word after a reply; 0 = always need it
-# How long you can pause before Abacus decides you've finished. Raise END_SILENCE if it still
-# cuts you off; lower it if it feels slow to react. (The transcript is prepared while this
-# pause runs, so a longer pause adds little to the response time.)
-END_SILENCE = 2.0             # this much silence ends your command
-END_SILENCE_UNFINISHED = 3.5  # ...unless the words so far sound unfinished ("open Chrome and"): then this much
+COMMAND_START_TIMEOUT = 10    # how long to wait for you to start talking after the chime
+
+# Conversation: the name is only needed to START talking. After each reply the microphone opens
+# again by itself and whatever you say next needs no "Abacus" / "Kaya". It closes when a window
+# passes in silence, when you say "that's all" / "thanks" / "never mind", or when what it hears
+# is plainly not meant for it (other people talking, a video): then it does nothing.
+FOLLOWUP_WINDOW = 8           # seconds it keeps listening after a reply; 0 = the name is needed every time
+FOLLOWUP_WINDOW_QUESTION = 15 # ...after a reply that asked you something
+FOLLOWUP_CHIME = True         # soft low chime when the microphone reopens; False = pop-up only
+
+# How long you can pause before Abacus decides you've finished. Raise these if it still cuts you
+# off; lower them if it feels slow to react: after you really are done, it waits out END_SILENCE
+# before it starts on the reply (the transcript is prepared meanwhile, so nothing else is added).
+END_SILENCE = 3.0             # this much silence ends your command
+END_SILENCE_UNFINISHED = 5.0  # ...unless the words so far sound unfinished ("open Chrome and"): then this much
 CONTINUE_FACTOR = 0.7         # once you're talking, sound this fraction of the start level still counts as speech
 EARLY_TRANSCRIPT_AFTER = 0.9  # start transcribing after this much silence, in case that was the end
 MAX_COMMAND = 45              # hard cap on one command
@@ -74,6 +98,7 @@ MAX_COMMAND = 45              # hard cap on one command
 # (no wake word) is typed into it. You hear the low chime when it starts listening.
 DICTATE_ON_CLICK = True
 DICTATE_START_TIMEOUT = 5     # seconds to start talking after the click, else it gives up quietly
+CLICK_DICTATION_END_SILENCE = 2.0   # pause that ends it (short, so a search box fills in promptly)
 DICTATE_ENTER = False         # True = press Enter after typing (search immediately)
 
 # Smart dictation ("Abacus, type ...", "Abacus, dictate", the hold-to-talk key, search-box
@@ -87,7 +112,7 @@ POLISH_TIMEOUT = 6            # seconds; if the clean-up takes longer, the raw w
 # Hold this key combination and talk; release to type what you said (no wake word, no cut-offs).
 # Examples: "ctrl+win", "f9", "ralt", "capslock". None = off.
 DICTATE_HOTKEY = "ctrl+win"
-DICTATION_END_SILENCE = 2.5   # "Abacus, dictate": pause that ends the passage
+DICTATION_END_SILENCE = 3.5   # "Abacus, dictate": pause that ends the passage
 MAX_DICTATION = 120           # longest single dictation, seconds
 
 # May Abacus drive your real mouse pointer?
@@ -138,6 +163,7 @@ AUTO_ALLOWED_TOOLS = [
     # hands: typing, keys, clicks, filling boxes, so "enter X" never stalls on a safety check
     "mcp__abacus__act", "mcp__abacus__background_click", "mcp__abacus__click",
     "mcp__abacus__type_text", "mcp__abacus__press_keys", "mcp__abacus__scroll",
+    "mcp__abacus__do_steps",
     # Claude in Chrome: read pages, open/close tabs, click and fill forms
     "mcp__claude-in-chrome__tabs_context_mcp", "mcp__claude-in-chrome__read_page",
     "mcp__claude-in-chrome__get_page_text", "mcp__claude-in-chrome__find",
@@ -149,6 +175,10 @@ AUTO_ALLOWED_TOOLS = [
     "mcp__abacus__ui_tweaks_list", "mcp__abacus__ui_tweak_save_css", "mcp__abacus__ui_tweak_change",
     "mcp__abacus__app_ui_open", "mcp__abacus__app_ui_inspect", "mcp__abacus__app_ui_try_css",
     "mcp__abacus__app_ui_screenshot",
+    # Skins (redrawn look of any app, taskbar at the top): every change is undoable.
+    "mcp__abacus__skin_theme", "mcp__abacus__skin_move", "mcp__abacus__skin_hide",
+    "mcp__abacus__skin_taskbar", "mcp__abacus__skin_clear", "mcp__abacus__skin_undo",
+    "mcp__abacus__skin_reset", "mcp__abacus__skin_status", "mcp__abacus__skin_preview",
 ]
 
 # On-screen pop-up: appears when you say "Abacus", shows your words live while you talk, then

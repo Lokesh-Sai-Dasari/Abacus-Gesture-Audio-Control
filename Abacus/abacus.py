@@ -11,6 +11,8 @@ Chrome, and restyle sites and apps (abacus_tweaks.py).
     python abacus.py --text "..." --quiet    the same, but print the reply instead of speaking
     python abacus.py --check          load everything, time each part, and exit
     python abacus.py --voices         hear a sample of each suggested voice
+    python abacus.py --voices kaya    hear the candidate voices for Kaya mode
+    python abacus.py --kaya           start in Kaya mode (abacus_kaya.py) instead of as Abacus
 """
 import argparse
 import asyncio
@@ -35,6 +37,7 @@ import numpy as np
 import sounddevice as sd
 
 import abacus_flow
+import abacus_kaya
 import abacus_state
 import abacus_tweaks
 import config
@@ -60,6 +63,34 @@ ACKS = ["On it.", "Right away, sir.", "Consider it done.", "Very good, sir.", "O
         "Leave it with me.", "As you wish."]
 NOT_CAUGHT = ["Sorry, I didn't catch that.", "Once more, sir? I missed that.",
               "I'm afraid that went past me. Again?"]
+# Lines spoken without the model. In Kaya mode the same kinds come from abacus_kaya.LINES.
+LINES = {
+    "ack": ACKS,
+    "not_caught": NOT_CAUGHT,
+    "mouse_on": ["Very good, sir. I'll use your mouse when a job calls for it."],
+    "mouse_off": ["Hands off the mouse, sir. I'll work in the background."],
+    "online": ["Abacus online. At your service, sir.", "Abacus online.",
+               "Good to be back, sir. Abacus online."],
+    "kaya_off": ["Abacus again, sir. I trust you were well looked after.",
+                 "Back at my post, sir."],
+    "kaya_already_off": ["Kaya mode is already off, sir."],
+}
+
+
+def line(kind: str) -> str:
+    """One stock line of this kind, in whichever personality is switched on."""
+    pool = abacus_kaya.LINES if abacus_kaya.active() else LINES
+    return random.choice(pool.get(kind) or LINES[kind])
+
+
+def speaker() -> str:
+    return abacus_kaya.NAME if abacus_kaya.active() else "Abacus"
+
+
+def wake_phrases() -> list[str]:
+    """The words Vosk listens for right now: "kaya" joins them while Kaya mode is on."""
+    extra = [abacus_kaya.WAKE_WORD] if abacus_kaya.active() else []
+    return list(config.WAKE_PHRASES) + extra
 
 
 def script_of(text: str) -> str:
@@ -128,10 +159,13 @@ def to_wav(pcm: np.ndarray, sr: int) -> bytes:
     return buf.getvalue()
 
 
-def mp3_to_wav(mp3: bytes, effect: bool) -> bytes:
-    """Decode edge-tts mp3, trim its padding silence, optionally add a faint 'suit' echo."""
+SPEECH_SR = 24000   # sample rate of everything the voice plays
+
+
+def mp3_to_pcm(mp3: bytes) -> np.ndarray:
+    """Decode edge-tts mp3 to samples (-1..1) and trim its padding silence."""
     import av
-    sr = 24000
+    sr = SPEECH_SR
     resampler = av.AudioResampler(format="s16", layout="mono", rate=sr)
     chunks = []
     with av.open(io.BytesIO(mp3)) as container:
@@ -141,6 +175,13 @@ def mp3_to_wav(mp3: bytes, effect: bool) -> bytes:
     loud = np.flatnonzero(np.abs(pcm) > 0.01)
     if loud.size:
         pcm = pcm[max(0, loud[0] - sr // 50): loud[-1] + sr // 10]
+    return pcm
+
+
+def mp3_to_wav(mp3: bytes, effect: bool) -> bytes:
+    """Decode edge-tts mp3, trim its padding silence, optionally add a faint 'suit' echo."""
+    sr = SPEECH_SR
+    pcm = mp3_to_pcm(mp3)
     if effect:
         out = np.concatenate([pcm, np.zeros(int(sr * 0.12), np.float32)])
         for delay, gain in ((0.018, 0.18), (0.047, 0.10), (0.090, 0.05)):
@@ -159,9 +200,34 @@ class Voice:
         self.cache = HERE / "voice_cache"
         self.cache.mkdir(exist_ok=True)
         self.sapi = None
-        self.mute = mute   # --quiet / --check: log what would be said, play nothing
+        self.sapi_name = None   # which installed Windows voice the fallback is set to
+        self.mute = mute  # --quiet / --check: log what would be said, play nothing
+
+    @staticmethod
+    def _fetch(text: str, voice: str, rate: str, pitch: str, volume: str = "+0%") -> np.ndarray:
+        """One request to the neural voice service, decoded to samples."""
+        import edge_tts
+
+        async def fetch() -> bytes:
+            tts = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, volume=volume)
+            return b"".join([c["data"] async for c in tts.stream() if c["type"] == "audio"])
+
+        return mp3_to_pcm(asyncio.run(fetch()))
+
+    def _kaya(self, text: str) -> bytes:
+        """Kaya's voice: each sentence shaped and voiced separately (see abacus_kaya.py)."""
+        key = hashlib.sha1(f"kaya|{abacus_kaya.signature()}|{text}".encode()).hexdigest()[:16]
+        path = self.cache / f"{key}.wav"
+        if path.exists():
+            return path.read_bytes()
+        wav = to_wav(abacus_kaya.render(text, self._fetch, SPEECH_SR), SPEECH_SR)
+        if len(text) <= self.CACHE_MAX_CHARS:
+            path.write_bytes(wav)
+        return wav
 
     def _neural(self, text: str) -> bytes:
+        if abacus_kaya.active():
+            return self._kaya(text)
         import edge_tts
         voice = getattr(config, "VOICES_BY_LANGUAGE", {}).get(script_of(text), config.VOICE)
         key = hashlib.sha1(f"{voice}|{config.VOICE_RATE}|{config.VOICE_PITCH}|"
@@ -184,18 +250,21 @@ class Voice:
         if self.sapi is None:
             import win32com.client
             self.sapi = win32com.client.Dispatch("SAPI.SpVoice")
-            if config.SAPI_VOICE_NAME:
-                for v in self.sapi.GetVoices():
-                    if config.SAPI_VOICE_NAME.lower() in v.GetDescription().lower():
-                        self.sapi.Voice = v
-                        break
+        name = (getattr(config, "KAYA_SAPI_VOICE_NAME", "Zira") if abacus_kaya.active()
+                else config.SAPI_VOICE_NAME)
+        if name and name != self.sapi_name:
+            for v in self.sapi.GetVoices():
+                if name.lower() in v.GetDescription().lower():
+                    self.sapi.Voice = v
+                    break
+            self.sapi_name = name
         self.sapi.Speak(text)
 
     def say(self, text: str) -> None:
         text = clean_for_speech(text)
         if not text:
             return
-        log.info("Abacus: %s", text)
+        log.info("%s: %s", speaker(), text)
         if self.mute:
             return
         try:
@@ -332,7 +401,7 @@ def wait_for_wake(mic: Mic, rec, transcribe: "Transcriber",
             heard = json.loads(rec.Result()).get("text", "")
         else:
             heard = json.loads(rec.PartialResult()).get("partial", "")
-        if not any(p in heard for p in config.WAKE_PHRASES):
+        if not any(p in heard for p in wake_phrases()):
             continue
         rec.Reset()
         if not config.WAKE_VERIFY:
@@ -435,11 +504,14 @@ class _Speculation:
 
 def record_command(mic: Mic, start_timeout: float, overlay=None, preview: LivePreview | None = None,
                    *, transcribe: "Transcriber | None" = None, end_silence: float | None = None,
-                   max_len: float | None = None, hold=None) -> Recording | None:
+                   max_len: float | None = None, hold=None, interrupt=None) -> "Recording | str | None":
     """Record one utterance. It ends after `end_silence` seconds of quiet, or longer
     (END_SILENCE_UNFINISHED) when the words so far sound unfinished, so a pause to think doesn't
     cut the command off. With `hold` (the hold-to-talk key) it simply records until the key is
-    released. Returns None if nothing was said."""
+    released. Returns None if nothing was said within `start_timeout`.
+
+    `interrupt` is polled while waiting for speech to start; if it returns a word (something
+    else now wants the microphone), the wait stops and that word is returned instead."""
     threshold = max(mic.noise * config.SPEECH_FACTOR, config.MIN_SPEECH_RMS)
     # Once you're talking, quieter sound still counts as speech: trailing words fade.
     keep_going = threshold * getattr(config, "CONTINUE_FACTOR", 0.7)
@@ -474,6 +546,9 @@ def record_command(mic: Mic, start_timeout: float, overlay=None, preview: LivePr
                     waited += BLOCK_SEC
                     if waited >= start_timeout:
                         return None
+                    why = interrupt() if interrupt is not None else None
+                    if why:
+                        return why
                 continue
             frames.append(data)
             if level > keep_going:
@@ -508,6 +583,22 @@ ABACUS = r"a?\W?bb?a\W?(c|k)+\W?(u|a|o|i)s"
 WAKE_PREFIX = re.compile(rf"^\W*(hello|hey|hi)?[\s,]*{ABACUS}\w*\W*", re.I)
 # What Whisper must hear for a wake to count: Abacus (or a near-miss spelling) as its own word.
 WAKE_CONFIRM = re.compile(rf"\b{ABACUS}\b", re.I)
+
+
+def strip_wake(text: str) -> str:
+    """Drop the wake word from the front of a transcript ("Abacus, open Chrome" -> "open Chrome").
+    In Kaya mode a leading "Kaya," goes too."""
+    text = WAKE_PREFIX.sub("", text).strip()
+    return abacus_kaya.strip_name(text) if abacus_kaya.active() else text
+
+
+def wake_confirmed(text: str) -> bool:
+    """Did Whisper hear a wake word in this audio?"""
+    if WAKE_CONFIRM.search(text):
+        return True
+    return abacus_kaya.active() and bool(abacus_kaya.CONFIRM.search(text))
+
+
 # "type Blinding Lights." -> "Blinding Lights" (Whisper adds the capital and the full stop).
 # One short leading word is allowed: the command recording can start with the tail of the wake
 # word ("cus, type ...") when Vosk fired early.
@@ -617,7 +708,7 @@ class Transcriber:
         else:
             lang = self.preview_lang
         text, _ = self._run(audio, lang, beam=1)
-        return WAKE_PREFIX.sub("", text).strip()
+        return strip_wake(text)
 
     def _run(self, audio: np.ndarray, lang: str, beam: int | None = None) -> tuple[str, float]:
         if beam is None:
@@ -659,7 +750,7 @@ class Transcriber:
     def full(self, audio: np.ndarray) -> tuple[str, str, list[tuple[str, str]]]:
         """(text, language, alternative readings). Safe to call from any thread."""
         lang, text, alts = self._pick_language(audio)
-        text = WAKE_PREFIX.sub("", text).strip()
+        text = strip_wake(text)
         if text.lower().strip(" .!?") in NOISE_TRANSCRIPTS:
             text = ""
         return text, lang, alts
@@ -674,16 +765,30 @@ class Transcriber:
                 audio, language="en", beam_size=1, without_timestamps=True,
                 condition_on_previous_text=False)
             text = " ".join(s.text for s in segments).strip()
-        return bool(WAKE_CONFIRM.search(text)), text
+        return wake_confirmed(text), text
 
 
 SAMPLE_VOICES = ["en-GB-RyanNeural", "en-GB-ThomasNeural", "en-US-ChristopherNeural",
                  "en-US-AndrewNeural", "en-US-GuyNeural"]
+# Adult American women's voices to try for Kaya mode (python abacus.py --voices kaya).
+KAYA_SAMPLE_VOICES = ["en-US-AvaNeural", "en-US-JennyNeural", "en-US-EmmaNeural",
+                      "en-US-AriaNeural", "en-US-MichelleNeural"]
 
 
 # ---------------------------------------------------------------- the assistant
 
 CANCEL_WORDS = {"never mind", "nevermind", "cancel", "nothing", "stop"}
+# Said in the open conversation window (no wake word), these simply end the conversation.
+END_WORDS = {"that's all", "that is all", "that's it", "that'll be all", "that will be all",
+             "thanks", "thank you", "no thanks", "no thank you", "thanks that's all", "i'm done",
+             "we're done", "all done", "goodbye", "bye", "good night", "stop listening",
+             "nothing else", "no that's all", "no that's it"}
+# A reply that leaves the next move with you: it ends in a question, or its last sentence asks
+# you to say something ("Say send it and it's on its way."). The window then stays open longer.
+EXPECTS_ANSWER = re.compile(
+    r"\?[\"')\]”]*\s*$|\b(?:say|tell me|let me know|give me)\b[^.?!]*[.!]?[\"')\]”]*\s*$", re.I)
+# What the agent answers when speech caught in the open window wasn't meant for it (persona.md).
+NOT_FOR_ME = "NOTFORME"
 # "make this more formal" style requests about selected text (see abacus_flow.edit_selection)
 EDIT_TARGET = re.compile(r"\b(this|that|it|selection|selected|highlighted|text|paragraph|sentence|"
                          r"message|email|grammar|spelling|typos?)\b", re.I)
@@ -723,6 +828,19 @@ class Assistant:
                  hold=None) -> None:
         self.backend, self.voice, self.overlay = backend, voice, overlay
         self.mic, self.transcribe, self.preview, self.hold = mic, transcribe, preview, hold
+        # How the last command left the conversation (see window()).
+        self.expects_answer = False   # the reply asked you something
+        self.over = False             # nothing more is expected: back to the wake word
+
+    def window(self) -> float:
+        """Seconds to keep listening, without the wake word, after what was just said and done.
+        0 = the conversation is over."""
+        base = getattr(config, "FOLLOWUP_WINDOW", 0)
+        if self.over or base <= 0:
+            return 0.0
+        if self.expects_answer:
+            return max(base, getattr(config, "FOLLOWUP_WINDOW_QUESTION", base))
+        return base
 
     # ---- overlay shorthands
     def show(self, state: str, text: str = "") -> None:
@@ -734,11 +852,25 @@ class Assistant:
             self.overlay.hide(after)
 
     # ---- routing
-    def command(self, text: str, lang: str = "en", alts: list[tuple[str, str]] | None = None) -> None:
+    def command(self, text: str, lang: str = "en", alts: list[tuple[str, str]] | None = None,
+                followup: bool = False) -> None:
+        """Act on one thing you said. `followup` = it was said in the open conversation window,
+        without the wake word, so it may not have been meant for the assistant at all."""
+        self.expects_answer = self.over = False
         plain = text.lower().strip(" .!?,")
         if plain in CANCEL_WORDS:
+            self.over = True
             self.hide()
             self.voice.say("Okay.")
+            return
+        if followup and re.sub(r"[,.!]", "", plain.replace("’", "'")) in END_WORDS:
+            log.info("You: %s  (conversation ended)", text)
+            self.over = True
+            self.hide()
+            return
+        kaya = abacus_kaya.toggle(plain) if getattr(config, "KAYA_MODE", True) else None
+        if kaya is not None:
+            self.set_kaya(kaya, text)
             return
         toggle = mouse_toggle(plain)
         if toggle is not None:
@@ -746,6 +878,7 @@ class Assistant:
             return
         if DICTATE_SESSION.match(plain) and self.mic is not None:
             log.info("You: %s  (dictation)", text)
+            self.over = True   # typing jobs are done when they're done: no open window after
             self.dictate(start_timeout=config.DICTATE_START_TIMEOUT, passage=True)
             return
         typed = TYPE_COMMAND.match(text)
@@ -753,20 +886,39 @@ class Assistant:
             # The user's own words, typed where the cursor is: no agent round trip.
             words = typed.group("words").strip("\"'")
             log.info("You: %s  (typing)", text)
+            self.over = True
             self.smart_type(words, lang)
             chime(high=False)
             return
         if abacus_flow.looks_like_edit(text) and (EDIT_TARGET.search(text) or len(text.split()) <= 3):
             ctx = abacus_flow.capture_context()
             if len(ctx.selection.strip()) >= 2 and self.edit_selection(text, ctx, lang):
+                self.over = True
                 return
-        self.ask(text, lang, alts or [])
+        self.ask(text, lang, alts or [], followup)
 
     def set_mouse(self, allowed: bool, text: str = "") -> None:
         abacus_state.set_mouse(allowed)
         log.info("You: %s  (mouse control %s)", text, "on" if allowed else "off")
-        reply = ("Very good, sir. I'll use your mouse when a job calls for it." if allowed else
-                 "Hands off the mouse, sir. I'll work in the background.")
+        reply = line("mouse_on" if allowed else "mouse_off")
+        self.show("reply", reply)
+        self.voice.say(reply)
+        self.hide(after=1.5)
+
+    def set_kaya(self, on: bool, text: str = "") -> None:
+        """Switch between Abacus and Kaya: the voice, the name it answers to, the pop-up label,
+        and the personality (a fresh agent conversation started with the other character)."""
+        changed = abacus_kaya.active() != on
+        abacus_kaya.set_active(on)
+        log.info("You: %s  (Kaya mode %s%s)", text, "on" if on else "off",
+                 "" if changed else ", no change")
+        if changed:
+            apply_look()
+            self.backend.reset()   # the character is fixed when a conversation starts
+            self.backend.warm()    # so the next one is ready by the time the greeting ends
+            reply = line("kaya_on" if on else "kaya_off")
+        else:
+            reply = line("kaya_already" if on else "kaya_already_off")
         self.show("reply", reply)
         self.voice.say(reply)
         self.hide(after=1.5)
@@ -811,8 +963,8 @@ class Assistant:
         rec = record_command(
             self.mic, start_timeout, self.overlay, self.preview, hold=hold,
             transcribe=None if hold is not None else self.transcribe,
-            end_silence=(getattr(config, "DICTATION_END_SILENCE", config.END_SILENCE)
-                         if passage else config.END_SILENCE),
+            end_silence=(getattr(config, "DICTATION_END_SILENCE", config.END_SILENCE) if passage
+                         else getattr(config, "CLICK_DICTATION_END_SILENCE", config.END_SILENCE)),
             max_len=getattr(config, "MAX_DICTATION", 120) if long_form else config.MAX_COMMAND)
         if rec is None:
             log.info("(dictation: nothing said)")
@@ -848,9 +1000,11 @@ class Assistant:
         log.info("  ...%s%s", label[0].lower() + label[1:], detail)
         self.show("thinking", label + detail)
 
-    def ask(self, text: str, lang: str, alts: list[tuple[str, str]]) -> None:
+    def ask(self, text: str, lang: str, alts: list[tuple[str, str]], followup: bool = False) -> None:
         self.show("thinking", text)
         notes = [f"Mouse control: {'on' if abacus_state.mouse_allowed() else 'off'}."]
+        if followup:
+            notes.append("No wake word: heard in the open conversation window after your last reply.")
         if lang != "en" or alts:
             name = LANG_NAMES.get(lang, lang)
             log.info("(spoken in %s; alternatives %s)", name, alts)
@@ -873,26 +1027,133 @@ class Assistant:
         worker = threading.Thread(target=run, daemon=True, name="ask")
         worker.start()
         # The agent is already working. Only fill the silence if it isn't done almost at once.
-        worker.join(timeout=getattr(config, "ACK_AFTER", 1.5))
+        # (Twice as patient for speech from the open window: if it turns out not to have been
+        # meant for the assistant, saying "On it." to someone else's sentence would be worse.)
+        worker.join(timeout=getattr(config, "ACK_AFTER", 1.5) * (2 if followup else 1))
         if worker.is_alive():
-            self.voice.say(random.choice(ACKS))
+            self.voice.say(line("ack"))
         worker.join()
         reply = box.get("reply") or "Done."
-        self.show("reply", clean_for_speech(reply))
+        if followup and NOT_FOR_ME in re.sub(r"[\W_]", "", reply).upper():
+            log.info("(not meant for %s: conversation closed, nothing done)", speaker())
+            self.over = True
+            self.hide()
+            return
+        spoken = clean_for_speech(reply)
+        self.expects_answer = bool(EXPECTS_ANSWER.search(spoken))
+        self.show("reply", spoken)
         self.voice.say(reply)
         self.hide(after=2.5)
+
+
+def conversation(assistant: Assistant, mic: Mic, voice: Voice, transcribe: "Transcriber",
+                 overlay=None, preview: LivePreview | None = None,
+                 requests: DictationRequests | None = None, hold=None) -> None:
+    """One conversation: the command that follows the wake word, then everything said while the
+    window stays open afterwards. After each reply the microphone listens again for
+    FOLLOWUP_WINDOW seconds (FOLLOWUP_WINDOW_QUESTION when the reply asked something), and what
+    is said then needs no wake word. Returns when a window passes in silence, when you end it
+    ("that's all", "never mind"), or when the speech turns out not to be meant for the assistant."""
+
+    def interrupted() -> str | None:
+        # A click into a text box or the hold-to-talk key wants the microphone for dictation.
+        if requests is not None and requests.pending():
+            return "click"
+        if hold is not None and hold.armed():
+            return "hold"
+        return None
+
+    timeout, followup, blanks = config.COMMAND_START_TIMEOUT, False, 0
+    while True:
+        recording = record_command(mic, timeout, overlay, preview, transcribe=transcribe,
+                                   interrupt=interrupted if followup else None)
+        if isinstance(recording, str):   # dictation outranks the open window
+            log.info("(conversation window closed: dictation)")
+            if recording == "click":
+                assistant.dictate(start_timeout=config.DICTATE_START_TIMEOUT)
+            else:
+                assistant.dictate(start_timeout=0, hold=hold)
+            mic.flush()
+            return
+        if recording is None:
+            if overlay:
+                overlay.hide()
+            if followup:
+                log.info("(conversation window closed: nothing said)")
+            return
+        text, lang, alts = recording.result or transcribe.full(recording.audio)
+        if not text:
+            if followup:
+                # A cough or a door in the open window isn't worth an apology; listen on once.
+                blanks += 1
+                if blanks >= 2:
+                    if overlay:
+                        overlay.hide()
+                    log.info("(conversation window closed: only noise)")
+                    return
+                mic.flush()
+                if overlay:
+                    overlay.show("listening")
+                continue
+            if overlay:
+                overlay.show("error")
+                overlay.hide(after=2.0)
+            voice.say(line("not_caught"))
+            assistant.expects_answer, assistant.over = True, False   # "say that again?"
+        else:
+            blanks = 0
+            if overlay:
+                overlay.text(text)  # the final, more careful transcript
+            assistant.command(text, lang, alts, followup=followup)
+        mic.flush()
+        timeout = assistant.window()
+        if timeout <= 0:
+            return  # back to waiting for the wake word
+        log.info("(listening for %.0fs, no wake word needed)", timeout)
+        if getattr(config, "FOLLOWUP_CHIME", True):
+            chime(high=False)
+            mic.flush()   # don't record the chime itself
+        if overlay:
+            overlay.show("listening")
+        followup = True
+
+
+def apply_look() -> None:
+    """The pop-up's reply label and colour follow whoever is speaking."""
+    try:
+        import abacus_overlay
+        abacus_overlay.STATES["reply"] = ((abacus_kaya.NAME, "#ff8fab") if abacus_kaya.active()
+                                          else ("Abacus", "#7bd88f"))
+    except Exception:
+        log.exception("overlay label not updated")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--text", help="send one typed command instead of listening")
-    parser.add_argument("--voices", action="store_true")
+    parser.add_argument("--voices", nargs="?", const="abacus", choices=["abacus", "kaya"],
+                        help="play voice samples (add 'kaya' for the Kaya mode candidates)")
+    parser.add_argument("--kaya", action="store_true", help="start in Kaya mode")
     parser.add_argument("--quiet", action="store_true", help="print replies instead of speaking")
     parser.add_argument("--check", action="store_true",
                         help="load everything, report how long each part took, and exit")
     args = parser.parse_args()
     setup_logging()
+    if args.kaya and getattr(config, "KAYA_MODE", True):
+        abacus_kaya.set_active(True)
+        apply_look()
+
+    if args.voices == "kaya":
+        abacus_kaya.set_active(True)
+        voice = Voice()
+        for name in KAYA_SAMPLE_VOICES:
+            config.KAYA_VOICE = name
+            print(name)
+            voice.say("Mmm, hi. This is one of the voices Kaya could have. "
+                      "It's late, Loki... one more thing, then bed. Deal?")
+        print('Put your favourite in config.py as KAYA_VOICE = "..."')
+        return
 
     if args.voices:
         voice = Voice()
@@ -931,8 +1192,19 @@ def main() -> None:
     abacus_tweaks.start_services()
     from vosk import KaldiRecognizer, Model, SetLogLevel
     SetLogLevel(-1)
-    rec = KaldiRecognizer(Model(str(VOSK_MODEL)), SAMPLE_RATE,
-                          json.dumps(config.WAKE_PHRASES + ["[unk]"]))
+    vosk_model = Model(str(VOSK_MODEL))
+    recognizers: dict[bool, KaldiRecognizer] = {}
+
+    def wake_recognizer() -> KaldiRecognizer:
+        """Vosk only hears the words in its grammar, so Kaya mode has its own recognizer
+        (made the first time it is needed) whose grammar includes "kaya"."""
+        mode = abacus_kaya.active()
+        if mode not in recognizers:
+            recognizers[mode] = KaldiRecognizer(vosk_model, SAMPLE_RATE,
+                                                json.dumps(wake_phrases() + ["[unk]"]))
+        return recognizers[mode]
+
+    wake_recognizer()
     transcribe = Transcriber()
     requests = DictationRequests() if config.DICTATE_ON_CLICK else None
     hold = abacus_flow.HoldKey(getattr(config, "DICTATE_HOTKEY", None))
@@ -961,14 +1233,13 @@ def main() -> None:
         return
     mic = Mic()
     assistant = Assistant(backend, voice, overlay, mic, transcribe, preview, hold)
-    voice.say(random.choice(["Abacus online. At your service, sir.", "Abacus online.",
-                             "Good to be back, sir. Abacus online."]))
+    voice.say(line("online"))
     mic.flush()
-    log.info("Listening for: %s  (close this window to quit)", ", ".join(config.WAKE_PHRASES))
+    log.info("Listening for: %s  (close this window to quit)", ", ".join(wake_phrases()))
 
     while True:
         try:
-            why = wait_for_wake(mic, rec, transcribe, requests, hold)
+            why = wait_for_wake(mic, wake_recognizer(), transcribe, requests, hold)
             if why == "click":
                 assistant.dictate(start_timeout=config.DICTATE_START_TIMEOUT)
                 mic.flush()
@@ -981,28 +1252,7 @@ def main() -> None:
             if overlay:
                 overlay.show("listening")
             chime()
-            timeout = config.COMMAND_START_TIMEOUT
-            while True:
-                recording = record_command(mic, timeout, overlay, preview, transcribe=transcribe)
-                if recording is None:
-                    if overlay:
-                        overlay.hide()
-                    break
-                text, lang, alts = recording.result or transcribe.full(recording.audio)
-                if not text:
-                    if overlay:
-                        overlay.show("error")
-                        overlay.hide(after=2.0)
-                    voice.say(random.choice(NOT_CAUGHT))
-                else:
-                    if overlay:
-                        overlay.text(text)  # the final, more careful transcript
-                    assistant.command(text, lang, alts)
-                mic.flush()
-                if config.FOLLOWUP_WINDOW <= 0:
-                    break  # back to waiting for the wake word
-                chime(high=False)  # follow-up window open
-                timeout = config.FOLLOWUP_WINDOW
+            conversation(assistant, mic, voice, transcribe, overlay, preview, requests, hold)
         except KeyboardInterrupt:
             raise
         except Exception:

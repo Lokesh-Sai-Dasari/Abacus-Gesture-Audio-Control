@@ -55,8 +55,11 @@ WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK = 0x200, 0x201, 0x2
 WM_RBUTTONDOWN, WM_RBUTTONUP, MK_LBUTTON, MK_RBUTTON = 0x204, 0x205, 0x1, 0x2
 
 BORROW_EVENT = "Local\\AbacusBorrowMouse"  # Gesture Control parks its pointer while this is set
-IDLE_NEEDED = 0.6     # s Venu must leave mouse/keyboard alone before Abacus borrows them
-IDLE_WAIT_MAX = 4.0   # s to wait for that before going ahead anyway
+IDLE_NEEDED = 0.35    # s Venu must leave mouse/keyboard alone before Abacus borrows them
+IDLE_WAIT_MAX = 1.5   # s to wait for that before going ahead anyway
+OWN_INPUT_SLACK_MS = 120  # input this soon after Abacus's own action is the action's own echo
+BURST_GAP = 3.0       # s after Abacus's last action before the pointer goes home (next action
+                      # usually follows within one model turn, so it can keep the borrow)
 MAX_ELEMENTS = 250    # elements listed per read_window call (keeps replies readable)
 MAX_DEPTH = 25
 READ_TIMEOUT = 10.0   # s; huge windows are cut short rather than hanging the call
@@ -363,29 +366,96 @@ def _idle_seconds() -> float:
 
 
 _borrow_event = kernel32.CreateEventW(None, True, False, BORROW_EVENT)  # manual-reset
+kernel32.GetTickCount.restype = wt.DWORD
+
+
+def _cursor() -> tuple[int, int]:
+    p = wt.POINT()
+    user32.GetCursorPos(ctypes.byref(p))
+    return p.x, p.y
+
+
+class _Burst:
+    """Back-to-back actions share one borrow. Gesture Control stays parked and the pointer goes
+    home only once the burst is over, instead of bouncing back between every click.
+
+    Speed-ups over borrowing per call:
+    - Abacus's own clicks and keys count as "input" to Windows. Before, each action then waited
+      for 0.6 s of idle caused by the previous action (measured 0.45-3.5 s per call). Now input
+      that is no newer than Abacus's own last action doesn't count as Venu's.
+    - The park/settle pause (one camera frame) is paid once per burst, not per call.
+    """
+    lock = threading.Lock()
+    active = False
+    home: tuple[int, int] | None = None   # where Venu left the pointer
+    left_at: tuple[int, int] | None = None  # where Abacus last left it
+    own_tick = 0                           # GetTickCount when Abacus's last action ended
+    restore = True                         # False after a hover move: leave the pointer there
+    timer: threading.Timer | None = None
+
+
+def _venu_idle() -> float:
+    """Seconds since Venu (not Abacus) last touched the mouse or keyboard."""
+    info = _LASTINPUTINFO(ctypes.sizeof(_LASTINPUTINFO), 0)
+    user32.GetLastInputInfo(ctypes.byref(info))
+    if _Burst.own_tick:
+        newer_by = (info.dwTime - _Burst.own_tick) & 0xFFFFFFFF  # wrap-safe tick difference
+        if newer_by <= OWN_INPUT_SLACK_MS or newer_by >= 0x80000000:
+            return 1e9  # the newest input is Abacus's own; Venu hasn't touched anything since
+    return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+def _end_burst():
+    with _Burst.lock:
+        if _Burst.active and _Burst.restore and _Burst.home and _cursor() == _Burst.left_at:
+            user32.SetCursorPos(*_Burst.home)  # only if Venu hasn't taken the pointer back
+        _Burst.active, _Burst.home, _Burst.left_at, _Burst.timer = False, None, None, None
+        kernel32.ResetEvent(_borrow_event)
 
 
 @contextlib.contextmanager
 def borrowed_mouse(restore: bool = True):
     """Lend Abacus the one real pointer politely: park the gesture pointer, wait until Venu
-    pauses, and put the cursor back where Venu left it."""
-    # Park Gesture Control first: its pointer movements count as "input", so waiting for idle
-    # before parking it could never succeed while a hand is in view.
-    kernel32.SetEvent(_borrow_event)
-    time.sleep(0.05)  # one camera frame for Gesture Control to let go
+    pauses, and put the cursor back where Venu left it once Abacus's burst of actions ends."""
+    with _Burst.lock:
+        if _Burst.timer:
+            _Burst.timer.cancel()
+            _Burst.timer = None
+        fresh = not _Burst.active
+        if fresh:
+            # Park Gesture Control first: its pointer movements count as "input", so waiting
+            # for idle before parking it could never succeed while a hand is in view.
+            kernel32.SetEvent(_borrow_event)
+            _Burst.active = True
+            _Burst.own_tick = 0
+    if fresh:
+        time.sleep(0.04)  # one camera frame for Gesture Control to let go
     waited = 0.0
-    while _idle_seconds() < IDLE_NEEDED and waited < IDLE_WAIT_MAX:
-        time.sleep(0.1)
-        waited += 0.1
-    pos = wt.POINT()
-    user32.GetCursorPos(ctypes.byref(pos))
+    while _venu_idle() < IDLE_NEEDED and waited < IDLE_WAIT_MAX:
+        time.sleep(0.05)
+        waited += 0.05
+    if _Burst.home is None or (_Burst.left_at and _cursor() != _Burst.left_at):
+        _Burst.home = _cursor()  # Venu moved it: that's the new home
     try:
         yield
     finally:
         if restore:
-            time.sleep(0.15)  # let the target app handle the click before the pointer leaves
-            user32.SetCursorPos(pos.x, pos.y)
-        kernel32.ResetEvent(_borrow_event)
+            time.sleep(0.06)  # let the target app take the click before anything else moves
+        with _Burst.lock:
+            _Burst.left_at = _cursor()
+            _Burst.own_tick = kernel32.GetTickCount()
+            _Burst.restore = restore
+            _Burst.timer = threading.Timer(BURST_GAP, _end_burst)
+            _Burst.timer.daemon = True
+            _Burst.timer.start()
+
+
+def release_now() -> None:
+    """End the burst at once (pointer home, Gesture Control back)."""
+    with _Burst.lock:
+        if _Burst.timer:
+            _Burst.timer.cancel()
+    _end_burst()
 
 
 # ---------------------------------------------------------------- ghost pointer

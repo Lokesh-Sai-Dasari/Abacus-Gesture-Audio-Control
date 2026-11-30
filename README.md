@@ -15,6 +15,8 @@ dictation, and when Abacus needs the real mouse it first parks the gesture point
 | Right | Point the index finger | Move the pointer (tilt the finger and/or move the hand) |
 | Right | Lift the middle finger | Click (twice quickly = double click) |
 | Right | Open the hand | Let go of the pointer to re-centre |
+| Right | Make a fist and hold still | Right click (the pointer stays free afterwards) |
+| Right | Make a fist and move it | Drag-select from where the fist closed |
 | Left | Point up / down | Scroll, continuously while held |
 | Left | Point left / right | Previous / next tab, or previous / next app over the desktop |
 | Left | Pinch / spread | Minimize / maximize the window |
@@ -35,6 +37,21 @@ How it works, and the decisions that mattered:
   side), and a learned camera angle switches on a "side view" mode for the docked case. Click
   thresholds keep adapting while you use it.
 
+### Eyes and head (`GestureControl/eye_control.py`)
+
+At start it asks where the camera is, and each position gets its own kind of hands-free pointer:
+
+- **Front camera: eye tracking.** A one-minute calibration (C in the preview) learns where you
+  are looking from your eyes and head together, and the pointer jumps to a steady look and then
+  holds still while your right hand does the fine work. G switches between "jump" and "follow".
+- **Side camera: head movement only.** From the side the far eye is hidden and gaze is unreliable,
+  so the head steers the pointer like a mouse: a slow turn moves it a little, a quick turn moves
+  it far. It works with no calibration; C learns your head range and blinks in about 40 seconds.
+- **Blinks** (both views, after calibration): close both eyes about a second to switch the
+  pointer on or off. With both eyes visible, a left wink clicks and a right wink right-clicks.
+- Calibrations are kept per desk setup and camera position. FaceLandmarker runs on the same
+  camera as the hands.
+
 ## Abacus voice assistant (`Abacus/`)
 
 Say **"Abacus, ..."** followed by a command in one breath. See [`Abacus/README.md`](Abacus/README.md)
@@ -54,6 +71,11 @@ for the full command list.
   self-corrections, then types the text in a style that suits the app it is going into.
 - **Safety:** routine actions run directly. Anything risky is blocked or shown as a Yes/No
   dialog, and messages to other people are only drafted until you say "Abacus, send it".
+- **Skins:** "make Spotify dark", "hide that sidebar", "move the taskbar to the top": Abacus
+  redraws any desktop app's window as you see it (Windows Graphics Capture plus a click-through
+  overlay), so it works on every app without a plugin and never restarts the app.
+- **Kaya mode:** "enable Kaya mode" swaps in a second voice and personality. Its character
+  file (`Abacus/kaya.md`) is personal and not included; write your own to use it.
 - **Feedback:** a small click-through overlay shows when it is listening, the live transcript,
   and the reply, which is also spoken with a neural voice (edge-tts).
 
@@ -71,6 +93,9 @@ Download the two models (they are not stored in the repo):
 
 - `GestureControl/models/hand_landmarker.task` from
   [MediaPipe Hand Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker#models)
+- `GestureControl/models/face_landmarker.task` from
+  [MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker#models)
+  (only needed for eye and head pointing; `--no-eyes` turns it off)
 - `Abacus/models/vosk-model-small-en-us-0.15/` (unzipped) from
   [alphacephei.com/vosk/models](https://alphacephei.com/vosk/models)
 
@@ -86,7 +111,9 @@ python GestureControl\gesture_control.py               # gestures + Abacus
 python Abacus\abacus.py                                # voice only
 ```
 
-Useful flags: `gesture_control.py --dry` (no input is sent), `--selftest` (camera and model check),
+Tests: `python GestureControl	ests	est_eye.py` and `python GestureControl	ests	est_view.py`.
+
+Useful flags: `gesture_control.py --dry` (no input is sent), `--selftest` (camera and model check), `--front` / `--side` / `--no-eyes`,
 `abacus.py --check` (silent health check), `abacus.py --text "..."` (type a command instead of speaking).
 Tuning constants are at the top of `gesture_control.py` and in `Abacus/config.py`.
 

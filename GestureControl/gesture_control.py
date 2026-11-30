@@ -8,6 +8,10 @@ Gestures (as seen in the mirrored preview):
                                               Clicking into a search box / text field starts
                                               dictation: say the words and Abacus types them
                                               (CLICK_MODE = "tap": push the finger forward instead)
+  * Close the hand into a fist, hold still .. right click, after about a third of a second, with
+                                              the hand still closed; then move (closed or
+                                              pointing again) to the menu and left click as usual
+  * Close the hand and move it at once ...... drag (select text / files) until the hand opens
   * Open the hand / curl the index .......... let go of the pointer (to re-centre your hand)
   LEFT hand - navigation
   * Point index finger up / down .......... scroll up / down, continuously while held
@@ -24,13 +28,30 @@ Gestures (as seen in the mirrored preview):
   * Snap fingers .......................... Spotify: resume last song if paused, else next track
   * Clap .................................. open PowerShell, run `claude`, choose Yes on the trust prompt
 
+  EYES (eye_control.py; calibrate once per desk setup and camera position: press C)
+  * Close both eyes ~1 s, open them ....... eye pointer on / off (a tick sounds at 0.75 s)
+  * Look somewhere ........................ the pointer jumps to where you are looking
+  * Camera at your SIDE: turn / nod head .. the head steers the pointer instead (slow = fine,
+                                            quick = far); blinks and winks are the same
+  * Close only the left eye ............... left click (hold it a full second: double click)
+  * Close only the right eye .............. right click
+    The hands work as usual meanwhile: left hand scrolls / switches tabs, right hand does the
+    fine pointing and can click too.
+
   VOICE
-  * "Abacus, <command>" ............................ the Abacus voice assistant (../Abacus),
+  * "Hey Abacus" / "Hello Abacus", then a command .. the Abacus voice assistant (../Abacus),
                                                     which starts and stops with this program
 
-Runs until the preview window is closed.  Keys in the preview: + / - pointer speed.
+At start it asks where the camera is: in FRONT of you (on the screen you look at) or to your
+SIDE (laptop beside the monitor).  Hand and eye gestures are read differently for the two, and
+each keeps its own calibration.  The last answer for this desk setup is offered as the default.
+
+Runs until the preview window is closed.  Keys in the preview: + / - pointer speed,
+C calibrate the eyes, B eye pointer on / off, G eye pointer style (jump / follow / head),
+V switch front / side camera, Esc cancel an eye calibration.
 Flags: --dry (no keystrokes), --selftest (camera/model check),
-       --calibrate (learn your hand's jitter and tap; saved to calibration.json, then runs normally).
+       --calibrate (learn your hand's jitter and tap; saved to calibration.json, then runs normally),
+       --front / --side (camera position, skips the question), --no-eyes (no eye tracking).
 """
 import asyncio
 import collections
@@ -45,12 +66,15 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
 import numpy as np
 from mediapipe import Image, ImageFormat
 from mediapipe.tasks.python import BaseOptions, vision
+
+import eye_control
 
 HERE = Path(__file__).resolve().parent
 MODEL = HERE / "models" / "hand_landmarker.task"
@@ -61,6 +85,11 @@ DEVICE_EXCLUDE = ("iriun", "virtual", "voice changer", "headset", "hands-free", 
 CAMERA_PREFER = ("hd user facing", "integrated", "webcam")  # first name match wins
 MIC_PREFER = ("microphone array", "realtek", "microphone")
 PREVIEW_W = 400            # preview window width (px)
+EYE_TRACKING = True        # look to move the pointer, wink to click (eye_control.py); False = hands only
+EYE_CAMERA = (1280, 720)   # camera mode used with eye tracking: an eye is only ~20 px wide at 640x480.
+#                            The hands still get the same 640x480 view as before (its centre crop).
+VIEW_PROMPT_SECS = 10      # s the front / side question waits before taking the default
+VIEW_HINT_DEG = 18.0       # a face turned this far from the camera suggests the camera is to the side
 SWAP_HANDEDNESS = True     # MediaPipe labels left/right backwards on this camera; flip them
 EXT_RATIO = 1.15           # finger counts as extended if wrist->tip > wrist->pip * this
 
@@ -109,6 +138,18 @@ TAP_FREEZE = 0.45          # tap progress (1 = click) at which the pointer stops
 TAP_REARM = 0.3            # progress must fall back below this before the next tap counts
 TAP_HOLD = 0.15            # s the pointer stays frozen after a click
 TAP_REFRACT = 0.12         # s minimum between clicks (double clicks still fit)
+# Fist (from pointing): close the right hand and keep it still for a moment -> right click, at
+# once, with the hand still closed; after that the closed hand simply moves the pointer (no
+# button held), and opening it goes back to normal pointing.  Close the hand and move it straight
+# away -> left-button drag (text / file selection) that ends on opening.  A quick close-and-open
+# is a right click too.
+FIST_INDEX = 0.9           # index wrist->tip over wrist->PIP below this = index curled into a fist
+FIST_HOLD = 0.12           # s the fist must hold before it counts (MediaPipe flickers a bent index)
+FIST_GRACE = 0.12          # s a fist may look open (flicker) before it counts as opened
+FIST_DRAG = 0.3            # palm lengths the fist must travel before a drag starts
+FIST_CLICK = 0.2           # s a fist that isn't travelling waits before it right-clicks; a drag must start sooner
+FIST_STILL = 0.6           # palm lengths/s below which the fist counts as not travelling
+FIST_REWIND = 0.6          # s looked back for the straight-index moment the action anchors to
 CURSOR_HZ = 250            # pointer redraw rate; it glides between camera frames
 CAL_FILE = HERE / "calibration.json"
 DEFAULT_CAL = {
@@ -221,6 +262,7 @@ dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.
 VK_MENU, VK_TAB, VK_SHIFT, VK_ESCAPE, VK_RETURN, VK_LWIN = 0x12, 0x09, 0x10, 0x1B, 0x0D, 0x5B
 VK_DOWN, VK_CONTROL = 0x28, 0x11
 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x2, 0x4
+MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x8, 0x10
 SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE = 3, 6, 9
 GW_HWNDNEXT, GW_OWNER = 2, 4
 GWL_EXSTYLE, WS_EX_TOOLWINDOW = -20, 0x80
@@ -291,6 +333,16 @@ def scroll(delta):
 def mouse_button(flags):
     inp = INPUT(type=0, mi=MOUSEINPUT(0, 0, 0, flags, 0, 0))
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+drag_held = False  # the left button is down for a fist drag
+
+
+def _drag_end():
+    global drag_held
+    if drag_held:
+        mouse_button(MOUSEEVENTF_LEFTUP)
+        drag_held = False
 
 
 ABACUS_BORROW_EVENT = "Local\\AbacusBorrowMouse"  # set by Abacus while it borrows the real mouse
@@ -541,12 +593,26 @@ class Profiles:
         if self.p is None:
             return ""
         state = "learned" if self.learned else "learning..."
-        return f"{self.p['name']} | {state} | camera {self.p['yaw_deg']:+.0f} deg"
+        return f"{self.p['name']} | {self.view} camera | {state} | {self.p['yaw_deg']:+.0f} deg"
+
+    @property
+    def view(self):
+        """"front" or "side": where the camera is.  The answer given at start if there is one,
+        else what pointing has taught (see learn_yaw)."""
+        if self.p is None:
+            return "front"
+        return self.p.get("view") or ("side" if self.p["side"] else "front")
+
+    def set_view(self, view):
+        if self.p is not None and self.p.get("view") != view:
+            self.p["view"] = view
+            self.dirty = True
+            log.info("camera position for %s set to %s", self.p["name"], view)
 
     def side_angle(self):
         """Radians of the user-right axis from camera-right when the camera is off to the
         side, else None (laptop-style: the camera's own axes are used, as before)."""
-        if self.p is None or not self.p["side"]:
+        if self.p is None or self.view != "side":
             return None
         return math.radians(self.p["aim_deg"])
 
@@ -729,20 +795,44 @@ class Cursor:
             self.t0 = now
             self.history.append((now, *self.target))
 
-    def click(self, at_t):
-        """Left click where the pointer was at at_t (just before the tap began to move it)."""
+    def move_to(self, x, y):
+        """Glide to an absolute position (the eye pointer jumping to where you look)."""
         with self.lock:
-            pos = self.target
+            now = time.perf_counter()
+            self.start = self._pos(now)
+            self.target = np.clip(np.array((x, y), dtype=np.float64), (self.left, self.top),
+                                  (self.left + self.width - 1, self.top + self.height - 1))
+            self.t0 = now
+            self.history.append((now, *self.target))
+
+    def pos_at(self, at_t):
+        """Where the pointer was (its target) at time at_t."""
+        with self.lock:
             for t, x, y in reversed(self.history):
                 if t <= at_t:
-                    pos = np.array((x, y))
-                    break
+                    return np.array((x, y))
+            return np.array(self.target)
+
+    def jump(self, pos):
+        """Put the pointer exactly at pos, cancelling any glide in progress."""
+        with self.lock:
+            pos = np.array(pos, dtype=np.float64)
             self.target = self.start = pos
             self.shown = (int(round(pos[0])), int(round(pos[1])))
             user32.SetCursorPos(*self.shown)
-        mouse_button(MOUSEEVENTF_LEFTDOWN)
+
+    def click(self, at_t, right=False):
+        """Click where the pointer was at at_t (just before the gesture began to move it)."""
+        self.click_at(self.pos_at(at_t), right)
+
+    def click_at(self, pos, right=False):
+        if pos is not None:
+            self.jump(pos)
+        down, up = ((MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) if right
+                    else (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP))
+        mouse_button(down)
         time.sleep(0.01)
-        mouse_button(MOUSEEVENTF_LEFTUP)
+        mouse_button(up)
 
     def _run(self):
         period = 1 / CURSOR_HZ
@@ -809,6 +899,11 @@ class Pointer:
         self.tap_level = 0.0
         self.last_click = float("-inf")
         self.clicks = 0
+        self.fist = None  # the fist in progress: dict(start=screen pos, drag=bool, ...)
+        self.fist_since = None
+        self.fist_filter = OneEuro(cal["mincutoff"], cal["beta"])
+        self.idx_hist = collections.deque()  # (t, index straightness) for the fist's anchor
+        self.right_clicks = self.drags = 0
         self._release()
 
     def _release(self):
@@ -825,7 +920,112 @@ class Pointer:
         self.frozen_until = self.settle_until = self.last_t = 0.0
 
     def release(self):
+        """Let go of everything; a drag in progress drops its button (no right click)."""
+        self._end_fist(None, cancel=True)
         self._release()
+
+    # -- fist: right click when it holds still, or a left-button drag when it moves at once
+    def _fist_step(self, h, t):
+        """Run the fist gesture; True while it owns the hand (normal pointing then sits out).
+
+        A fist has three possible lives.  It travels right after closing: a left-button drag
+        until it opens.  It stays put for FIST_CLICK: the right click fires there and then, and
+        from that moment the closed hand moves the pointer freely (to the menu that just
+        opened) with no button down.  It opens again before either: a right click on opening."""
+        if h is not None and hasattr(h, "idx_ratio"):
+            self.idx_hist.append((t, h.idx_ratio))
+        while self.idx_hist and t - self.idx_hist[0][0] > FIST_REWIND:
+            self.idx_hist.popleft()
+        closed = h is not None and getattr(h, "fist", False) and h.mid_ratio < self.cal["mid_down"]
+        f = self.fist
+        if f is None:
+            # Only a fist made from pointing counts, so a relaxed curled hand never clicks.
+            if not closed or not self.engaged:
+                self.fist_since = None
+                return False
+            if self.fist_since is None:
+                self.fist_since = t
+            if t - self.fist_since < FIST_HOLD:
+                return False  # meanwhile the bent index already holds the pointer still
+            # Anchor to the moment the index was straightest, before curling dragged the aim.
+            at = self.index_t
+            if self.idx_hist:
+                top = max(r for _, r in self.idx_hist) - 0.05
+                at = next(tt for tt, r in reversed(self.idx_hist) if r >= top)
+            start = self.cursor.pos_at(at) if self.cursor else None
+            self.fist = f = {"start": start, "drag": False, "clicked": False, "t0": t,
+                             "seen": t, "open_t": None, "last": None, "moved": np.zeros(2),
+                             "pending": np.zeros(2), "palm": h.palm}
+            self.fist_filter.reset()
+            self._release()  # the pointer re-engages fresh once the index points again
+            self.act("Fist: hold still = right click, move now = select", t)
+            return True
+        if not closed:
+            if h is None:
+                if t - f["seen"] > HAND_GRACE:
+                    self._end_fist(t, cancel=True)  # lost the hand: never a surprise right click
+                return True
+            if f["open_t"] is None:
+                f["open_t"] = t
+            if t - f["open_t"] > FIST_GRACE:
+                self._end_fist(t)
+            return True
+        f["seen"], f["open_t"] = t, None
+        f["palm"] += 0.1 * (h.palm - f["palm"])
+        f_cal = self.fist_filter
+        f_cal.mincutoff, f_cal.beta = self.cal["mincutoff"], self.cal["beta"] / f["palm"]
+        pos = f_cal(h.p[0], t)  # the wrist: the whole fist moves, nothing to aim with
+        if f["last"] is not None:
+            d = (pos - f["last"]) / f["palm"]
+            speed = float(np.linalg.norm(f_cal.dx)) / f["palm"]
+            k = smoothstep((speed - SPEED_SLOW) / (SPEED_FAST - SPEED_SLOW))
+            delta = d * (GAIN_SLOW + (GAIN_FAST - GAIN_SLOW) * k) * self.cal["speed"] * self.screen_scale
+            if f["drag"] or f["clicked"]:
+                # Dragging a selection, or the right click is done and the closed hand is now
+                # just the pointer: either way the pointer follows the hand.
+                self.total += delta
+                if self.cursor and delta.any():
+                    self.cursor.move_by(*delta)
+            else:
+                f["moved"] += d
+                f["pending"] += delta
+                if float(np.linalg.norm(f["moved"])) > FIST_DRAG:
+                    f["drag"] = True
+                    self.drags += 1
+                    self.act("Fist drag: selecting", t, self._drag_start if self.cursor else None)
+                elif t - f["t0"] >= FIST_CLICK and speed < FIST_STILL:
+                    # Closed and not going anywhere: this is a right click.  Fire it now rather
+                    # than on opening, so the hand is free to move to the menu straight away.
+                    self._fist_click(f, t)
+        f["last"] = pos
+        return True
+
+    def _fist_click(self, f, t):
+        f["clicked"] = True
+        self.right_clicks += 1
+        self.act("Fist: right click", t,
+                 (lambda: self.cursor.click_at(f["start"], right=True)) if self.cursor else None)
+
+    def _drag_start(self):
+        global drag_held
+        f = self.fist
+        self.cursor.jump(f["start"])
+        mouse_button(MOUSEEVENTF_LEFTDOWN)
+        drag_held = True
+        self.cursor.move_by(*f["pending"])  # catch up with the travel that started the drag
+
+    def _end_fist(self, t, cancel=False):
+        f, self.fist, self.fist_since = self.fist, None, None
+        if f is None:
+            return
+        if t is None:  # released from outside (Abacus borrowing, Alt+Tab view, ...)
+            if f["drag"] and self.cursor:
+                _drag_end()
+            return
+        if f["drag"]:
+            self.act("Fist opened: selection done", t, _drag_end if self.cursor else None)
+        elif not cancel and not f["clicked"]:
+            self._fist_click(f, t)  # a quick close-and-open, over before the hold time was up
 
     def refresh_screen(self):
         """Monitors changed: new desktop bounds, and gains re-scaled to the new primary."""
@@ -836,8 +1036,10 @@ class Pointer:
     def update(self, h, t):
         if abacus_borrowing():
             # Abacus is using the real mouse for a moment: don't fight it for the pointer
-            if self.engaged:
-                self._release()
+            if self.engaged or self.fist:
+                self.release()
+            return
+        if self._fist_step(h, t):
             return
         if h is None:
             if self.engaged and t - self.seen_t > HAND_GRACE:
@@ -1051,7 +1253,9 @@ def pick(names, prefer):
     return ok[0][0] if ok else None
 
 
-def open_camera():
+def open_camera(hi=False):
+    """Open the webcam.  Returns (capture, name, hi): hi is True when it runs in EYE_CAMERA
+    mode (asked for with hi=True, and only kept if it really delivers the frame rate)."""
     try:
         from pygrabber.dshow_graph import FilterGraph
         names = FilterGraph().get_input_devices()  # same order as OpenCV's DirectShow indices
@@ -1062,13 +1266,49 @@ def open_camera():
     if idx is None:
         fail("No usable webcam found (only excluded devices: %s)." % ", ".join(names))
     log.info("camera %d: %s (of %s)", idx, names[idx] if names else "?", names)
+    name = names[idx] if names else f"camera {idx}"
+    if hi:
+        # The order matters on this webcam: asked for MJPG before the size, it stays in raw
+        # YUY2, which manages only 10 fps at 1280x720.  Size, rate, then format gives 30.
+        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, EYE_CAMERA[0])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, EYE_CAMERA[1])
+        cap.set(cv2.CAP_PROP_FPS, 30)
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        size = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        fps = 0.0
+        if cap.isOpened() and size == tuple(EYE_CAMERA):
+            for _ in range(5):
+                cap.read()
+            t0, n = time.perf_counter(), 0
+            while n < 10 and time.perf_counter() - t0 < 1.5:
+                n += bool(cap.read()[0])
+            fps = n / max(time.perf_counter() - t0, 1e-3)
+        if fps >= 20:
+            log.info("camera mode %dx%d at %.0f fps (for eye tracking)", *size, fps)
+            return cap, name, True
+        log.warning("camera gave %sx%s at %.0f fps in eye-tracking mode; using 640x480", *size, fps)
+        cap.release()
     cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # raw YUY2 often caps at 15-20 fps
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     cap.set(cv2.CAP_PROP_FPS, 30)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always the newest frame: less pointer lag
-    return cap, names[idx] if names else f"camera {idx}"
+    return cap, name, False
+
+
+def hand_view(frame):
+    """The 640x480 picture the hand tracker has always had, cut from an EYE_CAMERA frame: this
+    webcam's 640x480 mode is the centre 4:3 of its 16:9 sensor, so hands look the same size
+    and every hand setting keeps its meaning.  Returns (picture, x offset, scale)."""
+    h, w = frame.shape[:2]
+    if (w, h) == (640, 480):
+        return frame, 0, 1.0
+    cw = min(w, int(round(h * 4 / 3)))
+    x0 = (w - cw) // 2
+    return cv2.resize(frame[:, x0:x0 + cw], (640, 480), interpolation=cv2.INTER_AREA), x0, 480.0 / h
 
 
 class SnapListener:
@@ -1418,6 +1658,10 @@ class Hand:
         self.snap_ready = (d(4, 12) / self.palm < 0.35 and d(4, 12) < d(4, 8)
                            and not self.ext["ring"] and not self.ext["pinky"])
         self.thumb_nearer_index = d(4, 8) <= d(4, 12)
+        # Fist: index curled right into the palm (a pointing hand reads ~1.4, a bent one ~1.1)
+        # and middle/ring/pinky curled too.
+        self.idx_ratio = d(0, 8) / max(d(0, 6), 1e-3)
+        self.fist = self.idx_ratio < FIST_INDEX and self.mrp_ext == 0
 
         # Index-finger direction (knuckle -> tip), only for a clear one-finger point.
         self.point_curled = self.ext["index"] and self.mrp_ext == 0
@@ -2007,7 +2251,9 @@ except Exception:
     CONNECTIONS = []
 
 
-def draw(frame, hands, engine, t, fps, mic=None, statuses=()):
+def draw(frame, hands, engine, t, fps, mic=None, statuses=(), eye=None, to_frame=None):
+    if eye is not None:
+        eye.draw(frame, t, to_frame or (lambda pt: pt))
     if mic:  # mic level meter (log scale), with the click threshold marked
         lvl = min(1.0, max(0.0, (np.log10(max(mic.level, 1e-5)) + 5) / 4))
         thr = (np.log10(SNAP_LEVEL) + 5) / 4
@@ -2030,7 +2276,8 @@ def draw(frame, hands, engine, t, fps, mic=None, statuses=()):
             cv2.circle(frame, (int(x), int(yy)), 4, (0, 200, 255), -1)
         tags = [h.role[0].upper(), "open" if h.open else "",
                 f"point-{h.point_dir}" if h.point_dir and h.role == "left" else "",
-                "snap" if h.snap_ready else "", f"p={h.pinch:.2f}"]
+                "snap" if h.snap_ready else "", "fist" if h.fist and h.role == "right" else "",
+                f"p={h.pinch:.2f}"]
         org = tuple(pts[0] + np.array([-40, 30]))
         cv2.putText(frame, " ".join(x for x in tags if x), org, cv2.FONT_HERSHEY_SIMPLEX,
                     0.5, (255, 255, 255), 2, cv2.LINE_AA)
@@ -2067,6 +2314,86 @@ def draw_calibration(frame, title, lines):
                     cv2.LINE_AA)
 
 
+# ---- the front / side question ------------------------------------------
+def choose_view(cap, tracker, default, known, notes=None, secs=VIEW_PROMPT_SECS):
+    """Ask where the camera is, over the live picture.  F / S, a click on a box, or Enter for
+    the highlighted one; after `secs` the highlighted one is taken.  When this desk setup has
+    no saved answer (`known` False), how far the face is turned from the camera picks the
+    highlight.  notes: {"front": ..., "side": ...}, a line shown in each box.
+    Returns "front" or "side", or None if the window was closed."""
+    pick_ = {"v": None}
+    boxes = {"front": (40, 150, 600, 235), "side": (40, 255, 600, 340)}
+
+    def on_mouse(event, x, y, flags, _):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            for name, (x0, y0, x1, y1) in boxes.items():
+                if x0 <= x <= x1 and y0 <= y <= y1:
+                    pick_["v"] = name
+
+    shown, t0, ts, yaws, hint = False, time.perf_counter(), 0, collections.deque(maxlen=20), ""
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            time.sleep(0.05)
+            continue
+        frame = cv2.flip(frame, 1)
+        if tracker is not None:
+            ts += 33
+            face = tracker.detect(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), ts)
+            if face is not None:
+                yaws.append(abs(math.degrees(face.yaw)))
+            if len(yaws) >= 8:
+                turned = float(np.median(yaws))
+                guess = "side" if turned >= VIEW_HINT_DEG else "front"
+                hint = "Your face is turned %.0f deg from the camera: looks like %s." % (turned, guess.upper())
+                if not known:
+                    default = guess
+        frame = hand_view(frame)[0]
+        frame = (frame * 0.35).astype(np.uint8)
+        left = max(0.0, secs - (time.perf_counter() - t0))
+        cv2.putText(frame, "Where is the camera?", (40, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.1,
+                    (0, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(frame, hint, (40, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
+        for name, key_, line in (("front", "F", "In FRONT of me - on the screen I look at"),
+                                 ("side", "S", "To my SIDE - laptop beside the monitor")):
+            x0, y0, x1, y1 = boxes[name]
+            on = name == default
+            cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 220, 0) if on else (120, 120, 120), 3 if on else 1)
+            cv2.putText(frame, key_, (x0 + 18, y0 + 56), cv2.FONT_HERSHEY_SIMPLEX, 1.4,
+                        (0, 220, 0) if on else (200, 200, 200), 3, cv2.LINE_AA)
+            cv2.putText(frame, line, (x0 + 80, y0 + 38), cv2.FONT_HERSHEY_SIMPLEX, 0.62,
+                        (255, 255, 255), 1 + on, cv2.LINE_AA)
+            cv2.putText(frame, (notes or {}).get(name, ""), (x0 + 80, y0 + 66), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.42, (170, 170, 170), 1, cv2.LINE_AA)
+        cv2.putText(frame, "Press F or S, or click.  Starting with %s in %d s (Enter = now)."
+                    % (default.upper(), math.ceil(left)), (40, 385), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(frame, "Hand and eye gestures are read differently for the two.", (40, 415),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (170, 170, 170), 1, cv2.LINE_AA)
+        cv2.imshow(WIN, frame)
+        k = cv2.waitKey(1) & 0xFF
+        if not shown:
+            shown = True
+            cv2.setMouseCallback(WIN, on_mouse)
+            try:
+                cv2.setWindowProperty(WIN, cv2.WND_PROP_TOPMOST, 1)
+            except cv2.error:
+                pass
+            cv2.moveWindow(WIN, max(0, (user32.GetSystemMetrics(0) - 640) // 2),
+                           max(0, (user32.GetSystemMetrics(1) - 480) // 3))
+        elif cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
+            return None
+        if k in (ord("f"), ord("F")):
+            pick_["v"] = "front"
+        elif k in (ord("s"), ord("S")):
+            pick_["v"] = "side"
+        elif k in (13, 32) or left <= 0:
+            pick_["v"] = pick_["v"] or default
+        if pick_["v"]:
+            cv2.setMouseCallback(WIN, lambda *a: None)
+            return pick_["v"]
+
+
 # ---- main ---------------------------------------------------------------
 def fail(msg):
     log.error(msg)
@@ -2084,8 +2411,9 @@ def main():
         pass
     if not MODEL.exists():
         fail(f"Hand model not found:\n{MODEL}")
+    want_eyes = EYE_TRACKING and "--no-eyes" not in sys.argv and eye_control.FACE_MODEL.exists()
 
-    cap, cam_name = open_camera()
+    cap, cam_name, hi_res = open_camera(hi=want_eyes)
     if not cap.isOpened():
         fail(f"Could not open the webcam '{cam_name}'. Is another app using it?")
     try:
@@ -2113,18 +2441,67 @@ def main():
     calibrator = Calibrator(cal) if "--calibrate" in sys.argv and not selftest else None
     engine = Engine(dry=not live, spotify=spotify, launcher=launcher, cal=cal)
     engine.pointer.adapt = profiles
+    tracker = pool = eye = None
+    if want_eyes:
+        try:
+            tracker = eye_control.FaceTracker()
+            pool = ThreadPoolExecutor(max_workers=1)  # the face is found while the hands are
+        except Exception:
+            log.exception("eye tracking unavailable")
+    # Where is the camera?  Asked at every start (the answer for this desk setup is the default).
+    view = "front" if "--front" in sys.argv else "side" if "--side" in sys.argv else None
+    if view is None and not selftest:
+        notes = ({v: eye_control.calibration_note(profiles.key if profiles else "default", v)
+                  for v in ("front", "side")} if tracker else None)
+        view = choose_view(cap, tracker, profiles.view if profiles else "front",
+                           bool(profiles and profiles.p.get("view")), notes)
+        if view is None:  # the window was closed instead of answering
+            if tracker:
+                pool.shutdown(wait=True)
+                tracker.close()
+            if abacus:
+                abacus.stop()
+            if mic:
+                mic.close()
+            cap.release()
+            cv2.destroyAllWindows()
+            log.info("closed at the camera question")
+            return
+    if profiles and view:
+        profiles.set_view(view)
+    if tracker is not None and not selftest:
+        eye = eye_control.EyeControl(engine.pointer.cursor, engine._act, OneEuro)
+        eye.set_profile(profiles.key if profiles else "default", profiles.view if profiles else view)
     setup_t = time.perf_counter()
     if abacus and abacus.proc:
         try:
             engine.pointer.on_click = SearchDictation().clicked
+            if eye:
+                eye.on_click = engine.pointer.on_click
         except Exception:
             log.exception("search-box dictation unavailable")
+    if eye:
+        # A click by hand gesture tells the eyes where you were looking, like a wink click does.
+        dictate = engine.pointer.on_click
+
+        def hand_clicked():
+            if dictate:
+                dictate()
+            if eye:
+                eye.clicked(time.perf_counter())
+        engine.pointer.on_click = hand_clicked
+        if not eye.model:
+            engine.last_action, engine.last_action_t = "Press C: calibrate eye tracking (1 min)", time.perf_counter() + 6
+    mouse_down = False
+    preview_hidden = False
+    faces_seen = 0
     t_start = time.perf_counter()
     last_ts = -1
     fps, frames, seen = 0.0, 0, collections.Counter()
     prev_t = None
     calib_end = 0.0
-    log.info("started (dry=%s, selftest=%s)", dry, selftest)
+    log.info("started (dry=%s, selftest=%s, camera=%s, eyes=%s, %s)", dry, selftest,
+             profiles.view if profiles else view, bool(tracker), "1280x720" if hi_res else "640x480")
 
     try:
         with vision.HandLandmarker.create_from_options(options) as landmarker:
@@ -2137,8 +2514,24 @@ def main():
                 t = time.perf_counter()
                 ts = max(int((t - t_start) * 1000), last_ts + 1)
                 last_ts = ts
+                face_job = None
+                if tracker is not None:  # the whole (bigger) picture for the face ...
+                    face_job = pool.submit(tracker.detect, cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), ts)
+                frame, crop_x, crop_k = hand_view(frame)  # ... and the usual 640x480 for the hands
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 result = landmarker.detect_for_video(Image(image_format=ImageFormat.SRGB, data=rgb), ts)
+                face = None
+                if face_job is not None:
+                    try:
+                        face = face_job.result()
+                    except Exception:
+                        log.exception("face tracking failed; eye tracking is off for this run")
+                        if eye:
+                            eye.cancel_calibration()
+                        tracker.close()  # explicitly, never by garbage collection (see close)
+                        tracker, eye, face_job = None, None, None
+                        engine.last_action, engine.last_action_t = "Eye tracking stopped (see gesture.log)", t
+                    faces_seen += face is not None
                 h_px, w_px = frame.shape[:2]
                 hands = []
                 for i, lms in enumerate(result.hand_landmarks):
@@ -2150,20 +2543,38 @@ def main():
                              if i < len(getattr(result, "hand_world_landmarks", None) or []) else None)
                     hands.append(Hand(lms, w_px, h_px, label, cat.score if cat else 1.0, world))
                 sounds = mic.drain() if mic else ()
-                if calibrator and not calibrator.done:
+                hand_cal = bool(calibrator and not calibrator.done)
+                if hand_cal:
                     calibrator.update(hands, t)  # the engine sits out until calibration ends
                     if calibrator.done:
                         calib_end = t
                         if profiles:
                             profiles.reset_click()
+                elif eye and eye.calibrating:
+                    engine.pointer.release()  # the screen is covered by the eye calibration
                 else:
                     engine.update(hands, t, sounds)
+                if eye:
+                    # A real mouse button going down is a click to learn from; while one is held
+                    # (dragging a window, selecting text) the pointer must not jump to the eyes.
+                    held = bool((user32.GetAsyncKeyState(0x01) | user32.GetAsyncKeyState(0x02)) & 0x8000)
+                    if held and not mouse_down:
+                        eye.clicked(t)
+                    mouse_down = held
+                    # the eyes stand back while something else owns the pointer
+                    eye.update(face, t, paused=(hand_cal or engine.mode != "NORMAL" or abacus_borrowing()
+                                                or bool(launcher and launcher.busy) or held or drag_held
+                                                or engine.pointer.fist is not None))
                 if profiles and t - setup_t >= SETUP_POLL:
                     setup_t = t
                     if profiles.activate(*current_setup()):
                         engine.pointer.release()
                         engine.pointer.refresh_screen()
                         engine.last_action, engine.last_action_t = f"Setup: {profiles.describe()}", t
+                        if eye:  # another desk setup: its own eye calibration (or none yet)
+                            eye.cancel_calibration()
+                            eye.set_profile(profiles.key, profiles.view)
+                            eye.pointer.screen_scale = user32.GetSystemMetrics(0) / eye_control.GAIN_REF_W
                     profiles.maybe_save(t)
 
                 frames += 1
@@ -2174,19 +2585,44 @@ def main():
 
                 if selftest:
                     if frames >= 90:
-                        print(f"selftest ok: camera '{cam_name}', mic '{mic.name if mic else None}', "
-                              f"{frames} frames, {fps:.1f} fps, hand counts {dict(seen)}")
+                        print(f"selftest ok: camera '{cam_name}' {'1280x720' if hi_res else '640x480'}, "
+                              f"mic '{mic.name if mic else None}', {frames} frames, {fps:.1f} fps, "
+                              f"hand counts {dict(seen)}, "
+                              + (f"face in {faces_seen} frames" if tracker else "eye tracking off"))
                         return
                     continue
 
                 statuses = [launcher.status if launcher else "", spotify.status if spotify else "",
-                            abacus.status if abacus else ""]
-                draw(frame, hands, engine, t, fps, mic, statuses)
+                            abacus.status if abacus else "", eye.status(t) if eye else ""]
+                draw(frame, hands, engine, t, fps, mic, statuses, eye,
+                     lambda pt: ((pt[0] - crop_x) * crop_k, pt[1] * crop_k))
                 if calibrator and (not calibrator.done or t - calib_end < 8):
                     draw_calibration(frame, *calibrator.prompt(t))
-                preview = cv2.resize(frame, (PREVIEW_W, int(PREVIEW_W * h_px / w_px)))
-                cv2.imshow(WIN, preview)
+                # The preview is always on top, so it steps aside while the eye calibration has
+                # the screen (it would cover the dot in the top right corner).
+                hide = bool(eye and eye.calibrating)
+                if hide != preview_hidden and own_hwnd:
+                    user32.ShowWindow(own_hwnd, 0 if hide else 4)  # SW_HIDE / SW_SHOWNOACTIVATE
+                    preview_hidden = hide
+                if not preview_hidden:
+                    preview = cv2.resize(frame, (PREVIEW_W, int(PREVIEW_W * h_px / w_px)))
+                    cv2.imshow(WIN, preview)
                 k = cv2.waitKey(1) & 0xFF
+                if eye and k != 255:
+                    if k == 27:
+                        eye.cancel_calibration()
+                    elif k in (ord("c"), ord("C")):
+                        eye.start_calibration(t)
+                    elif k in (ord("b"), ord("B")) and not eye.calibrating:
+                        eye.set_active(not eye.active, t, why="Key")
+                    elif k in (ord("g"), ord("G")):
+                        eye.toggle_style(t)
+                if k in (ord("v"), ord("V")) and profiles and not (eye and eye.calibrating):
+                    profiles.set_view("side" if profiles.view == "front" else "front")
+                    engine.pointer.release()
+                    engine.last_action, engine.last_action_t = f"Camera: {profiles.view}", t
+                    if eye:
+                        eye.set_profile(profiles.key, profiles.view)
                 if k in (ord("+"), ord("="), ord("-")):
                     cal["speed"] = round(min(max(cal["speed"] * (1.15 if k != ord("-") else 1 / 1.15),
                                                  0.3), 4.0), 2)
@@ -2202,16 +2638,28 @@ def main():
                     except cv2.error:
                         pass
                     cv2.moveWindow(WIN, user32.GetSystemMetrics(0) - PREVIEW_W - 30, 30)
-                elif cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
+                elif (not user32.IsWindow(own_hwnd) if preview_hidden
+                      else cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1):
                     break  # the user closed the window
     finally:
         if live:
             alt(False)  # never leave Alt stuck down
+            _drag_end()  # ... nor the left button of a fist drag
         if profiles:
             try:
                 profiles.save()
             except Exception:
                 log.exception("could not save %s", PROFILES_FILE.name)
+        if eye:
+            eye.cancel_calibration()
+            try:
+                eye.save()
+            except Exception:
+                log.exception("could not save %s", eye_control.EYE_FILE.name)
+        if pool:
+            pool.shutdown(wait=True)
+        if tracker:
+            tracker.close()
         if abacus:
             abacus.stop()
         cap.release()
@@ -2230,4 +2678,5 @@ if __name__ == "__main__":
         log.exception("crashed")
         if alt_held:
             key(VK_MENU, up=True)
+        _drag_end()
         user32.MessageBoxW(None, f"Gesture Control crashed:\n{exc}\n\nSee gesture.log", WIN, 0x10)
