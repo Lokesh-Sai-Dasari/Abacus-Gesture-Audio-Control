@@ -134,7 +134,7 @@ python GestureControl\gesture_control.py               # gestures + Abacus
 python Abacus\abacus.py                                # voice only
 ```
 
-Tests: `python GestureControl	ests	est_eye.py` and `python GestureControl	ests	est_view.py` and `python GestureControl	ests	est_overlay.py`.
+Tests: `python GestureControl\tests\test_eye.py`, `python GestureControl\tests\test_view.py`, `python GestureControl\tests\test_overlay.py`.
 
 Useful flags: `gesture_control.py --dry` (no input is sent), `--selftest` (camera and model check), `--front` / `--side` / `--no-eyes` / `--no-overlay`,
 `abacus.py --check` (silent health check), `abacus.py --text "..."` (type a command instead of speaking).
