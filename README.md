@@ -37,6 +37,29 @@ How it works, and the decisions that mattered:
   side), and a learned camera angle switches on a "side view" mode for the docked case. Click
   thresholds keep adapting while you use it.
 
+### On-screen feedback over every app (`GestureControl/desktop_overlay.py`)
+
+A click-through layer drawn over the whole desktop shows what your hands and eyes are doing,
+whatever app is in front. It needs no extension or plugin in any app: it is a few small
+always-on-top Windows layers with per-pixel transparency (UpdateLayeredWindow), drawn with
+OpenCV and PIL on its own thread, that never take focus and are left out of screenshots.
+
+- **Cursor halo:** a scope ring that turns as you move and leaves a short trail when you move
+  fast, then tightens into a crosshair while a click is made. Clicks ripple, right clicks ripple
+  twice in another colour, and a fist fills an arc as it counts down to its right click.
+- **Left hand:** chevrons stream up or down while you scroll, and arrows sweep for tab switches.
+  A pinch shrinks viewfinder corners off the window it minimizes, and a reverse pinch opens them.
+- **Eyes and head:** an almond around the ring for the eye pointer (its lids close as you hold
+  your eyes shut to toggle it), and a compass with a heading arrow for head steering.
+- **HUD:** a glass capsule showing which hands are in view, the mode, the last action and the
+  camera position. It moves to the other edge when the pointer comes near it.
+- **Adapts:** per-monitor DPI and multiple monitors, a contrast edge picked from the brightness
+  under the pointer, the Windows light/dark theme and accent colour, a quiet compact mode over
+  fullscreen apps, and no trail or spinning when Windows' animation effects are off.
+
+`python GestureControl\desktop_overlay.py --demo` walks through it without a camera, and
+`--no-overlay` turns it off. Settings are at the top of the file.
+
 ### Eyes and head (`GestureControl/eye_control.py`)
 
 At start it asks where the camera is, and each position gets its own kind of hands-free pointer:
@@ -111,9 +134,9 @@ python GestureControl\gesture_control.py               # gestures + Abacus
 python Abacus\abacus.py                                # voice only
 ```
 
-Tests: `python GestureControl	ests	est_eye.py` and `python GestureControl	ests	est_view.py`.
+Tests: `python GestureControl	ests	est_eye.py` and `python GestureControl	ests	est_view.py` and `python GestureControl	ests	est_overlay.py`.
 
-Useful flags: `gesture_control.py --dry` (no input is sent), `--selftest` (camera and model check), `--front` / `--side` / `--no-eyes`,
+Useful flags: `gesture_control.py --dry` (no input is sent), `--selftest` (camera and model check), `--front` / `--side` / `--no-eyes` / `--no-overlay`,
 `abacus.py --check` (silent health check), `abacus.py --text "..."` (type a command instead of speaking).
 Tuning constants are at the top of `gesture_control.py` and in `Abacus/config.py`.
 

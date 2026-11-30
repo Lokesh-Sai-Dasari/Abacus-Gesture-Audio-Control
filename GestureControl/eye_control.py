@@ -1348,7 +1348,8 @@ class EyeControl:
     one_euro: the OneEuro filter class
     on_click: called after a left click by wink (search-box dictation)"""
 
-    def __init__(self, cursor, act, one_euro, screen_w=None, path=EYE_FILE, sound=beep, render=True):
+    def __init__(self, cursor, act, one_euro, screen_w=None, path=EYE_FILE, sound=beep, render=True,
+                 ring=True):
         self.cursor, self.act, self.sound, self.render = cursor, act, sound, render
         self.path = Path(path)
         self.pointer = EyePointer(cursor, one_euro, screen_w or user32.GetSystemMetrics(0))
@@ -1363,7 +1364,8 @@ class EyeControl:
         self.clicks = {"left": 0, "right": 0, "double": 0}
         self.was_busy = False
         self.learn_after = 0.0
-        self.ring = PointerRing() if render else None  # the "eye cursor" around the pointer
+        # the "eye cursor" around the pointer (the desktop overlay draws its own instead)
+        self.ring = PointerRing() if render and ring else None
         self.style_chosen = False  # G picked this profile's style (else the camera position decides)
         try:
             self.data = json.loads(self.path.read_text())

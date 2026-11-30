@@ -47,11 +47,14 @@ SIDE (laptop beside the monitor).  Hand and eye gestures are read differently fo
 each keeps its own calibration.  The last answer for this desk setup is offered as the default.
 
 Runs until the preview window is closed.  Keys in the preview: + / - pointer speed,
-C calibrate the eyes, B eye pointer on / off, G eye pointer style (jump / follow / head),
+C calibrate the eyes (front camera) or head range (side), B eye/head pointer on / off,
+G eye pointer style (front camera: jump / follow; the side camera always steers by head),
 V switch front / side camera, Esc cancel an eye calibration.
 Flags: --dry (no keystrokes), --selftest (camera/model check),
        --calibrate (learn your hand's jitter and tap; saved to calibration.json, then runs normally),
-       --front / --side (camera position, skips the question), --no-eyes (no eye tracking).
+       --front / --side (camera position, skips the question), --no-eyes (no eye tracking),
+       --no-overlay (no on-screen feedback; see desktop_overlay.py).
+On-screen feedback over every app (cursor halo, click ripples, HUD) is desktop_overlay.py.
 """
 import asyncio
 import collections
@@ -75,6 +78,10 @@ from mediapipe import Image, ImageFormat
 from mediapipe.tasks.python import BaseOptions, vision
 
 import eye_control
+try:
+    import desktop_overlay  # the on-screen layer over every app (desktop_overlay.py)
+except Exception:  # never let the overlay stop the gestures from working
+    desktop_overlay = None
 
 HERE = Path(__file__).resolve().parent
 MODEL = HERE / "models" / "hand_landmarker.task"
@@ -85,6 +92,7 @@ DEVICE_EXCLUDE = ("iriun", "virtual", "voice changer", "headset", "hands-free", 
 CAMERA_PREFER = ("hd user facing", "integrated", "webcam")  # first name match wins
 MIC_PREFER = ("microphone array", "realtek", "microphone")
 PREVIEW_W = 400            # preview window width (px)
+OVERLAY = True             # draw gesture feedback over the whole desktop (desktop_overlay.py); --no-overlay turns it off
 EYE_TRACKING = True        # look to move the pointer, wink to click (eye_control.py); False = hands only
 EYE_CAMERA = (1280, 720)   # camera mode used with eye tracking: an eye is only ~20 px wide at 640x480.
 #                            The hands still get the same 640x480 view as before (its centre crop).
@@ -1558,6 +1566,7 @@ class SearchDictation:
     VALUE_PATTERN = 10002
 
     def __init__(self):
+        self.on_field = None  # called with the text box's name when dictation starts
         kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
         kernel32.CreateEventW.restype = wt.HANDLE
         kernel32.SetEvent.argtypes = [wt.HANDLE]
@@ -1592,6 +1601,11 @@ class SearchDictation:
             if field is not None:
                 log.info("Clicked into text box %r: dictation", field)
                 kernel32.SetEvent(self.event)
+                if self.on_field:
+                    try:
+                        self.on_field(field)
+                    except Exception:
+                        log.exception("overlay event failed")
 
     def _text_field(self, uia, lib):
         return self.describe(uia.GetFocusedElement(), lib)
@@ -1799,6 +1813,7 @@ class Engine:
         self.mode = "NORMAL"
         self.cooldown_until = 0.0
         self.last_action, self.last_action_t = "", 0.0
+        self.on_act = None  # called with (label, t) for every action, before it runs (the overlay)
         self.spread_since = None
         self.minimized = []
         self.point_block = False
@@ -1811,6 +1826,11 @@ class Engine:
     def _act(self, label, t, fn=None):
         log.info(label)
         self.last_action, self.last_action_t = label, t
+        if self.on_act:
+            try:
+                self.on_act(label, t)
+            except Exception:
+                log.exception("overlay event failed")
         if fn and not self.dry:
             fn()
 
@@ -2052,6 +2072,34 @@ class Engine:
         while self.sw_anchor - h.cx > STEP:
             self.sw_anchor -= STEP
             self._act("Select left", t, lambda: (key(VK_SHIFT), tap(VK_TAB), key(VK_SHIFT, up=True)))
+
+
+# ---- the desktop overlay ---------------------------------------------------
+def overlay_snapshot(engine, eye, hands, t, view="front", hidden=False):
+    """What the overlay should show this frame (desktop_overlay.Snapshot)."""
+    p = engine.pointer
+    fist = None
+    if p.fist is not None:
+        f = p.fist
+        fist = {"progress": min(max((t - f["t0"]) / FIST_CLICK, 0.0), 1.0), "drag": f["drag"],
+                "clicked": f["clicked"], "anchor": tuple(f["start"]) if f["start"] is not None else None}
+    point = None
+    if engine.point_dir and any(h.role == "left" for h in hands):
+        charge = min(max((t - engine.point_since) / POINT_HOLD, 0.0), 1.0)
+        point = (engine.point_dir, charge, bool(engine.point_fired))
+    eye_state = None
+    if eye is not None:
+        g = eye.gestures
+        closing = 0.0
+        if g.calibrated and g.cfg.get("toggle") and g.kind == "BOTH":
+            closing = min(max((t - g.kind_t) / eye_control.BLINK_HOLD, 0.0), 1.0)
+        eye_state = {"active": eye.active and not eye.calibrating, "style": eye.pointer.style,
+                     "closing": closing, "calibrating": eye.calibrating}
+    return desktop_overlay.Snapshot(
+        hands=tuple(sorted({h.role for h in hands if getattr(h, "role", None)})),
+        engaged=bool(p.engaged), locked=bool(p.engaged and (t < p.frozen_until or p.mid_up)),
+        fist=fist, point=point, mode=engine.mode, eye=eye_state, abacus=abacus_borrowing(),
+        hidden=hidden, view=view or "front")
 
 
 # ---- calibration --------------------------------------------------------
@@ -2469,13 +2517,25 @@ def main():
             return
     if profiles and view:
         profiles.set_view(view)
+    ui = None
+    if not selftest and OVERLAY and desktop_overlay and "--no-overlay" not in sys.argv:  # --dry too: practice
+        try:
+            ui = desktop_overlay.Overlay()
+            engine.on_act = lambda label, t: ui.act(label, t)
+        except Exception:
+            log.exception("desktop overlay unavailable")
+            ui = None
     if tracker is not None and not selftest:
-        eye = eye_control.EyeControl(engine.pointer.cursor, engine._act, OneEuro)
+        # the overlay draws the eye pointer itself, so the old ring window isn't needed then
+        eye = eye_control.EyeControl(engine.pointer.cursor, engine._act, OneEuro, ring=ui is None)
         eye.set_profile(profiles.key if profiles else "default", profiles.view if profiles else view)
     setup_t = time.perf_counter()
     if abacus and abacus.proc:
         try:
-            engine.pointer.on_click = SearchDictation().clicked
+            dictation = SearchDictation()
+            if ui:
+                dictation.on_field = lambda name: ui.act("Dictation: %s" % (name or "text box"))
+            engine.pointer.on_click = dictation.clicked
             if eye:
                 eye.on_click = engine.pointer.on_click
         except Exception:
@@ -2565,6 +2625,9 @@ def main():
                     eye.update(face, t, paused=(hand_cal or engine.mode != "NORMAL" or abacus_borrowing()
                                                 or bool(launcher and launcher.busy) or held or drag_held
                                                 or engine.pointer.fist is not None))
+                if ui:
+                    ui.push(overlay_snapshot(engine, eye, hands, t, profiles.view if profiles else view,
+                                             hidden=hand_cal or bool(eye and eye.calibrating)))
                 if profiles and t - setup_t >= SETUP_POLL:
                     setup_t = t
                     if profiles.activate(*current_setup()):
@@ -2660,6 +2723,8 @@ def main():
             pool.shutdown(wait=True)
         if tracker:
             tracker.close()
+        if ui:
+            ui.close()
         if abacus:
             abacus.stop()
         cap.release()
